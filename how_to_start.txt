@@ -1,0 +1,8 @@
+vibe-trading init              # interactive .env setup
+vibe-trading                   # launch CLI
+vibe-trading serve --port 8899 # launch web UI
+vibe-trading-mcp               # start MCP server (stdio)
+vibe-trading run -p "Backtest a 20/50-day MA crossover on AAPL for the past year"
+
+.venv\Scripts\Activate.ps1
+vibe-trading
