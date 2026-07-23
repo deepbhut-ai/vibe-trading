@@ -13,6 +13,12 @@ one-shot helper and the underlying session primitives:
     GET  /ai/sessions/{id}/messages   list messages (read the final answer)
     GET  /ai/sessions/{id}/events     SSE stream for a session
     POST /ai/sessions/{id}/cancel     cancel an in-flight run
+
+Streaming routes auto-close after `attempt.completed` or `attempt.failed` and
+forward ONLY that terminal event to the client. All intermediate events
+(text_delta, tool_call, tool_progress, tool_result, thinking_done, heartbeat,
+llm_usage, etc.) are dropped. The client receives exactly 1 event with the
+full final answer in `attempt.completed.summary`, then the stream closes.
 """
 
 from typing import Any
@@ -27,6 +33,66 @@ from app.services.vibe_trading_client import vibe_trading_client
 from app.utils.deps import get_current_user
 
 router = APIRouter(prefix="/ai", tags=["ai"])
+
+
+# ---------------------------------------------------------------------------
+# SSE stream helpers
+# ---------------------------------------------------------------------------
+# Upstream event types that mark the end of a run. When either is seen, the
+# gateway closes the stream so the client doesn't sit on endless heartbeats.
+_TERMINAL_EVENTS = {"attempt.completed", "attempt.failed"}
+
+# Upstream events that are forwarded to the client. Everything else is dropped.
+# With this allowlist, the client receives ONLY the terminal event carrying the
+# full final answer (attempt.completed.summary) or the error (attempt.failed).
+# This is the simplest possible stream: 1 event, then close.
+_FORWARDED_EVENTS = {"attempt.completed", "attempt.failed"}
+
+
+def _event_type_from_line(line: str) -> str | None:
+    """Return the event type if `line` is an `event: <type>` header, else None."""
+    if line.startswith("event: "):
+        return line[len("event: "):].strip()
+    return None
+
+
+async def _filtered_event_stream(session_id: str) -> Any:
+    """Forward upstream SSE events, keeping only terminal events and stopping after them.
+
+    Behavior:
+      - Each SSE event block is buffered until the terminating blank line.
+      - Only `attempt.completed` and `attempt.failed` are forwarded to the
+        client. All other events (text_delta, tool_call, tool_progress,
+        thinking_done, heartbeat, etc.) are dropped.
+      - After yielding the terminal event, the generator returns, closing the
+        stream.
+
+    The client receives exactly 1 event containing the full final answer in
+    `attempt.completed.summary` (or the error in `attempt.failed.error`).
+    """
+    buffer: list[str] = []
+    current_event_type: str | None = None
+    async for line in vibe_trading_client.stream_events(session_id):
+        if line == "":
+            # End of an SSE event block. Forward only allowlisted events.
+            is_terminal = current_event_type in _TERMINAL_EVENTS
+            is_forwarded = current_event_type in _FORWARDED_EVENTS
+            if is_forwarded and buffer:
+                for buffered_line in buffer:
+                    yield f"{buffered_line}\n"
+                yield "\n"  # the blank line that terminates the block
+            buffer = []
+            current_event_type = None
+            if is_terminal:
+                return
+            continue
+
+        # Track the event type from the `event:` header line.
+        if line.startswith("event: "):
+            current_event_type = _event_type_from_line(line)
+
+        # Buffer every line; we decide whether to forward at block end.
+        buffer.append(line)
 
 
 # ---------------------------------------------------------------------------
@@ -109,8 +175,8 @@ async def ai_run_stream(
 
     async def event_generator():
         try:
-            async for line in vibe_trading_client.stream_events(session_id):
-                yield f"{line}\n"
+            async for chunk in _filtered_event_stream(session_id):
+                yield chunk
         except Exception as exc:  # noqa: BLE001
             yield f"event: error\ndata: {exc}\n\n"
 
@@ -194,11 +260,15 @@ async def session_events(
     session_id: str,
     _: User = Depends(get_current_user),
 ) -> StreamingResponse:
-    """Forward the upstream SSE event stream for a session."""
+    """Forward the upstream SSE event stream for a session.
+
+    Only the terminal event (attempt.completed or attempt.failed) is forwarded;
+    all intermediate events are dropped. The stream auto-closes after it.
+    """
     async def event_generator():
         try:
-            async for line in vibe_trading_client.stream_events(session_id):
-                yield f"{line}\n"
+            async for chunk in _filtered_event_stream(session_id):
+                yield chunk
         except Exception as exc:  # noqa: BLE001
             yield f"event: error\ndata: {exc}\n\n"
 

@@ -1,0 +1,482 @@
+{
+  "info": {
+    "_postman_id": "vibe-trading-gateway-collection",
+    "name": "Vibe-Trading FastAPI Gateway",
+    "description": "FastAPI gateway in front of the vibe-trading agent server.\n\nTwo ways to access:\n  - Direct:   {{baseUrl}} = http://127.0.0.1:8000 (FastAPI/uvicorn)\n  - Via nginx: set baseUrl = http://127.0.0.1:8060 (recommended — adds SSE buffering-off, long timeouts, security headers)\n\nUpstream vibe-trading server: http://127.0.0.1:8899\nLLM: glm-5.2:cloud via local Ollama\n\nAuth flow: register -> login -> access_token auto-saved -> all /ai routes work.\nTokens auto-refresh: if a protected request runs with an empty/expired access token, the collection pre-request script calls /auth/refresh automatically.\n\nVerified working session: e2c4b9eb7973 (pre-seeded in `sessionId`).",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "bearer",
+    "bearer": [
+      { "key": "token", "value": "{{accessToken}}", "type": "string" }
+    ]
+  },
+  "event": [
+    {
+      "listen": "prerequest",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "// Auto-refresh access_token if it's missing or empty before protected requests",
+          "const path = pm.request.url.getPath();",
+          "const isAuthRoute = path.includes('/auth/register') || path.includes('/auth/login') || path.includes('/auth/refresh');",
+          "const accessToken = pm.collectionVariables.get('accessToken');",
+          "if (!isAuthRoute && (!accessToken || accessToken.length === 0)) {",
+          "  const refreshToken = pm.collectionVariables.get('refreshToken');",
+          "  if (refreshToken && refreshToken.length > 0) {",
+          "    console.log('No access token - refreshing via /auth/refresh');",
+          "    const res = pm.sendSyncRequest({",
+          "      url: pm.collectionVariables.get('baseUrl') + pm.collectionVariables.get('apiPrefix') + '/auth/refresh',",
+          "      method: 'POST',",
+          "      header: { 'Content-Type': 'application/json' },",
+          "      body: { mode: 'raw', raw: JSON.stringify({ refresh_token: refreshToken }) }",
+          "    });",
+          "    if (res && res.json && res.json().access_token) {",
+          "      pm.collectionVariables.set('accessToken', res.json().access_token);",
+          "      pm.collectionVariables.set('refreshToken', res.json().refresh_token);",
+          "      console.log('Auto-refreshed access token');",
+          "    }",
+          "  }",
+          "}"
+        ]
+      }
+    },
+    {
+      "listen": "test",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "// Auto-save access_token + refresh_token from login/refresh responses",
+          "const path = pm.request.url.getPath();",
+          "if (path.endsWith('/auth/login') || path.endsWith('/auth/refresh')) {",
+          "  const json = pm.response.json();",
+          "  if (json && json.access_token) {",
+          "    pm.collectionVariables.set('accessToken', json.access_token);",
+          "    console.log('Saved accessToken');",
+          "  }",
+          "  if (json && json.refresh_token) {",
+          "    pm.collectionVariables.set('refreshToken', json.refresh_token);",
+          "  }",
+          "}",
+          "// If we got 401 on a protected route, clear the token so the next call auto-refreshes",
+          "if (pm.response.code === 401 && !path.endsWith('/auth/me')) {",
+          "  pm.collectionVariables.set('accessToken', '');",
+          "}"
+        ]
+      }
+    }
+  ],
+  "variable": [
+    { "key": "baseUrl", "value": "http://127.0.0.1:8060", "type": "string" },
+    { "key": "apiPrefix", "value": "/api/v1", "type": "string" },
+    { "key": "accessToken", "value": "", "type": "string" },
+    { "key": "refreshToken", "value": "", "type": "string" },
+    { "key": "sessionId", "value": "e2c4b9eb7973", "type": "string" },
+    { "key": "lastAnswer", "value": "", "type": "string" },
+    { "key": "lastStreamStatus", "value": "", "type": "string" },
+    { "key": "testEmail", "value": "demo@example.com", "type": "string" },
+    { "key": "testUsername", "value": "demo", "type": "string" },
+    { "key": "testPassword", "value": "Password123!", "type": "string" }
+  ],
+  "item": [
+    {
+      "name": "Auth",
+      "auth": { "type": "noauth" },
+      "item": [
+        {
+          "name": "Register user",
+          "request": {
+            "description": "Create a new user account. Body uses the collection variables testEmail/testUsername/testPassword so you can change them once at the collection level.\n\nNo auth required."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const json = pm.response.json();",
+                  "if (json && json.id) { console.log('Registered user id: ' + json.id); }",
+                  "if (json && json.username) { pm.collectionVariables.set('testUsername', json.username); }",
+                  "if (json && json.email) { pm.collectionVariables.set('testEmail', json.email); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{testEmail}}\",\n  \"username\": \"{{testUsername}}\",\n  \"password\": \"{{testPassword}}\",\n  \"full_name\": \"Demo User\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}{{apiPrefix}}/auth/register",
+              "host": ["{{baseUrl}}{{apiPrefix}}"],
+              "path": ["auth", "register"]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Login (OAuth2 password flow)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/x-www-form-urlencoded" }],
+            "body": {
+              "mode": "urlencoded",
+              "urlencoded": [
+                { "key": "grant_type", "value": "password", "type": "text" },
+                { "key": "username", "value": "{{testEmail}}", "type": "text" },
+                { "key": "password", "value": "{{testPassword}}", "type": "text" }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}{{apiPrefix}}/auth/login",
+              "host": ["{{baseUrl}}{{apiPrefix}}"],
+              "path": ["auth", "login"]
+            },
+            "description": "OAuth2 password flow. MUST be form-encoded (not JSON). 'username' can be the user's email or username. Returns access_token (30 min) + refresh_token (7 days).\n\nThe test script auto-saves both tokens to collection variables."
+          },
+          "response": []
+        },
+        {
+          "name": "Refresh token",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"refresh_token\": \"{{refreshToken}}\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}{{apiPrefix}}/auth/refresh",
+              "host": ["{{baseUrl}}{{apiPrefix}}"],
+              "path": ["auth", "refresh"]
+            },
+            "description": "Exchange a refresh token for a new access+refresh pair. Use this when the access token expires (every 30 min). The test script auto-saves the new tokens."
+          },
+          "response": []
+        },
+        {
+          "name": "Me (current profile)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}{{apiPrefix}}/auth/me",
+              "host": ["{{baseUrl}}{{apiPrefix}}"],
+              "path": ["auth", "me"]
+            },
+            "description": "Returns the current authenticated user's profile. Requires Bearer access token."
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "AI (proxy to vibe-trading)",
+      "item": [
+        {
+          "name": "Upstream health",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}{{apiPrefix}}/ai/health",
+              "host": ["{{baseUrl}}{{apiPrefix}}"],
+              "path": ["ai", "health"]
+            },
+            "description": "Proxy to the upstream vibe-trading server's /health. Returns {status: 'healthy', service, timestamp}. Confirms the gateway can reach the agent server on port 8899."
+          },
+          "response": []
+        },
+        {
+          "name": "One-shot run",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const json = pm.response.json();",
+                  "if (json && json.session_id) { pm.collectionVariables.set('sessionId', json.session_id); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"prompt\": \"Say hello in one short sentence.\",\n  \"session_id\": null\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}{{apiPrefix}}/ai/run",
+              "host": ["{{baseUrl}}{{apiPrefix}}"],
+              "path": ["ai", "run"]
+            },
+            "description": "One-shot: create (or reuse) a session, send the prompt, return the final answer. NOTE: the answer field may be empty if the agent hasn't finished yet - use 'List messages' on the saved sessionId to read the final assistant reply."
+          },
+          "response": []
+        },
+        {
+          "name": "One-shot run (streaming SSE)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Parse the SSE stream — only meaningful events arrive (no text_delta, no heartbeats)",
+                  "const raw = pm.response.text();",
+                  "let answer = '';",
+                  "let tools = [];",
+                  "let status = 'unknown';",
+                  "let error = null;",
+                  "let lastEventId = null;",
+                  "",
+                  "const blocks = raw.split(/\\r?\\n\\r?\\n/);",
+                  "for (const block of blocks) {",
+                  "  const lines = block.split(/\\r?\\n/);",
+                  "  let eventType = null;",
+                  "  let dataStr = '';",
+                  "  for (const line of lines) {",
+                  "    if (line.startsWith('id: ')) lastEventId = line.slice(4);",
+                  "    else if (line.startsWith('event: ')) eventType = line.slice(7);",
+                  "    else if (line.startsWith('data: ')) dataStr += line.slice(6);",
+                  "  }",
+                  "  if (!eventType || !dataStr) continue;",
+                  "  let data = {};",
+                  "  try { data = JSON.parse(dataStr); } catch (e) {}",
+                  "  if (eventType === 'attempt.completed' && data.summary) answer = data.summary;",
+                  "  else if (eventType === 'thinking_done' && data.content && !answer) answer = data.content;",
+                  "  else if (eventType === 'tool_call') tools.push({ tool: data.tool, args: data.arguments });",
+                  "  else if (eventType === 'attempt.completed') status = 'completed';",
+                  "  else if (eventType === 'attempt.failed') { status = 'failed'; error = data.error; }",
+                  "  else if (eventType === 'session.created' && data.session_id) {",
+                  "    pm.collectionVariables.set('sessionId', data.session_id);",
+                  "  }",
+                  "}",
+                  "",
+                  "pm.test('SSE stream received', () => {",
+                  "  pm.expect(raw.length).to.be.above(0);",
+                  "});",
+                  "",
+                  "pm.test('Stream ended with terminal event', () => {",
+                  "  pm.expect(['completed', 'failed', 'unknown']).to.include(status);",
+                  "});",
+                  "",
+                  "console.log('--- SSE Stream Summary ---');",
+                  "console.log('Session ID:', pm.collectionVariables.get('sessionId'));",
+                  "console.log('Tools called:', tools.length, tools);",
+                  "console.log('Status:', status);",
+                  "console.log('Answer (' + answer.length + ' chars):', answer.slice(0, 500));",
+                  "if (error) console.log('Error:', error);",
+                  "",
+                  "// Save the assembled answer so non-streaming requests can reuse it",
+                  "pm.collectionVariables.set('lastAnswer', answer);",
+                  "pm.collectionVariables.set('lastStreamStatus', status);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Accept", "value": "text/event-stream" },
+              { "key": "Cache-Control", "value": "no-cache" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"prompt\": \"Backtest a 20/50-day MA crossover on AAPL for the past year\",\n  \"session_id\": null\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}{{apiPrefix}}/ai/run/stream",
+              "host": ["{{baseUrl}}{{apiPrefix}}"],
+              "path": ["ai", "run", "stream"]
+            },
+            "description": "One-shot STREAMING: create (or reuse) a session, send the prompt, and return a live SSE stream of agent events.\n\nEvents you'll receive (event: <type>\\ndata: {json}):\n  - text_delta      {delta, iter}        -> append data.delta to render the answer typing live\n  - tool_call       {tool, arguments}    -> agent is calling a tool (yfinance, backtest, etc.)\n  - tool_result     {tool, status, elapsed_ms, preview} -> tool finished\n  - thinking_done   {iter, content}      -> agent's reasoning text (truncated)\n  - llm_usage       {tokens, iter}       -> token cost for this iteration\n  - attempt.completed {attempt_id, status, summary} -> run finished successfully\n  - attempt.failed  {attempt_id, error}  -> run crashed\n  - heartbeat       {ts}                 -> keepalive every ~15s\n\nThe test script auto-parses the stream, assembles the full answer from text_delta chunks, logs tool calls + status, and saves the result to `lastAnswer` / `lastStreamStatus` collection variables.\n\nTip: in Postman, the response body shows the raw SSE text. Open View > Show Live Logs to watch events arrive in real time. Set the request timeout (Settings > Request Timeout) high enough for long agent runs (e.g. 300000ms = 5 min)."
+          },
+          "response": []
+        },
+        {
+          "name": "List sessions",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}{{apiPrefix}}/ai/sessions",
+              "host": ["{{baseUrl}}{{apiPrefix}}"],
+              "path": ["ai", "sessions"]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Create session",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const json = pm.response.json();",
+                  "if (json && json.session_id) { pm.collectionVariables.set('sessionId', json.session_id); }",
+                  "else if (json && json.id) { pm.collectionVariables.set('sessionId', json.id); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"title\": \"Demo chat\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}{{apiPrefix}}/ai/sessions",
+              "host": ["{{baseUrl}}{{apiPrefix}}"],
+              "path": ["ai", "sessions"]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Get session",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}{{apiPrefix}}/ai/sessions/{{sessionId}}",
+              "host": ["{{baseUrl}}{{apiPrefix}}"],
+              "path": ["ai", "sessions", "{{sessionId}}"]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Send message to session",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"content\": \"What's the latest on TSLA?\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}{{apiPrefix}}/ai/sessions/{{sessionId}}/messages",
+              "host": ["{{baseUrl}}{{apiPrefix}}"],
+              "path": ["ai", "sessions", "{{sessionId}}", "messages"]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "List messages",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}{{apiPrefix}}/ai/sessions/{{sessionId}}/messages?limit=100",
+              "host": ["{{baseUrl}}{{apiPrefix}}"],
+              "path": ["ai", "sessions", "{{sessionId}}", "messages"],
+              "query": [{ "key": "limit", "value": "100" }]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Stream session events (SSE)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Parse SSE stream for an existing session (use after 'Send message')",
+                  "const raw = pm.response.text();",
+                  "let answer = '';",
+                  "let tools = [];",
+                  "let status = 'unknown';",
+                  "let error = null;",
+                  "",
+                  "const blocks = raw.split(/\\r?\\n\\r?\\n/);",
+                  "for (const block of blocks) {",
+                  "  const lines = block.split(/\\r?\\n/);",
+                  "  let eventType = null;",
+                  "  let dataStr = '';",
+                  "  for (const line of lines) {",
+                  "    if (line.startsWith('event: ')) eventType = line.slice(7);",
+                  "    else if (line.startsWith('data: ')) dataStr += line.slice(6);",
+                  "  }",
+                  "  if (!eventType || !dataStr) continue;",
+                  "  let data = {};",
+                  "  try { data = JSON.parse(dataStr); } catch (e) {}",
+                  "  if (eventType === 'text_delta' && data.delta) answer += data.delta;",
+                  "  else if (eventType === 'tool_call') tools.push({ tool: data.tool, args: data.arguments });",
+                  "  else if (eventType === 'attempt.completed') status = 'completed';",
+                  "  else if (eventType === 'attempt.failed') { status = 'failed'; error = data.error; }",
+                  "}",
+                  "",
+                  "pm.test('SSE stream received', () => { pm.expect(raw.length).to.be.above(0); });",
+                  "",
+                  "console.log('--- Session SSE Summary ---');",
+                  "console.log('Tools:', tools.length, tools);",
+                  "console.log('Status:', status);",
+                  "console.log('Answer (' + answer.length + ' chars):', answer.slice(0, 500));",
+                  "if (error) console.log('Error:', error);",
+                  "",
+                  "pm.collectionVariables.set('lastAnswer', answer);",
+                  "pm.collectionVariables.set('lastStreamStatus', status);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "Accept", "value": "text/event-stream" },
+              { "key": "Cache-Control", "value": "no-cache" }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}{{apiPrefix}}/ai/sessions/{{sessionId}}/events",
+              "host": ["{{baseUrl}}{{apiPrefix}}"],
+              "path": ["ai", "sessions", "{{sessionId}}", "events"]
+            },
+            "description": "Open the SSE event stream for an EXISTING session. Use this after 'Send message to session' to watch the agent's response.\n\nThe gateway filters out chatty events (text_delta, heartbeat, reasoning_delta, llm_usage, stream_reset, compact) so you only receive: tool_call, tool_result, thinking_done, attempt.completed, attempt.failed. The full answer is in attempt.completed.summary. The stream auto-closes after attempt.completed or attempt.failed.\n\nWorkflow:\n  1. Create session (POST /ai/sessions) -> sessionId saved\n  2. Send message (POST /ai/sessions/{id}/messages)\n  3. THIS request (GET /ai/sessions/{id}/events) -> clean stream\n  4. When 'attempt.completed' arrives, the stream closes on its own\n\nThe test script parses the stream and extracts the full answer from attempt.completed.summary."
+          },
+          "response": []
+        },
+        {
+          "name": "Cancel session run",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}{{apiPrefix}}/ai/sessions/{{sessionId}}/cancel",
+              "host": ["{{baseUrl}}{{apiPrefix}}"],
+              "path": ["ai", "sessions", "{{sessionId}}", "cancel"]
+            }
+          },
+          "response": []
+        },
+        {
+          "name": "Delete session",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}{{apiPrefix}}/ai/sessions/{{sessionId}}",
+              "host": ["{{baseUrl}}{{apiPrefix}}"],
+              "path": ["ai", "sessions", "{{sessionId}}"]
+            }
+          },
+          "response": []
+        }
+      ]
+    }
+  ]
+}

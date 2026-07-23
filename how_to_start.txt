@@ -6,3 +6,9 @@ vibe-trading run -p "Backtest a 20/50-day MA crossover on AAPL for the past year
 
 .venv\Scripts\Activate.ps1
 vibe-trading
+
+# Start everything (Gateway 8035 + Agent 8060)
+powershell -ExecutionPolicy Bypass -File .\scripts\start-all.ps1
+
+# Stop everything
+powershell -ExecutionPolicy Bypass -File .\scripts\stop-all.ps1
