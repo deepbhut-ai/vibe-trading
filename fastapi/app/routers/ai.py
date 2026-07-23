@@ -42,11 +42,13 @@ router = APIRouter(prefix="/ai", tags=["ai"])
 # gateway closes the stream so the client doesn't sit on endless heartbeats.
 _TERMINAL_EVENTS = {"attempt.completed", "attempt.failed"}
 
-# Upstream events that are forwarded to the client. Everything else is dropped.
-# With this allowlist, the client receives ONLY the terminal event carrying the
-# full final answer (attempt.completed.summary) or the error (attempt.failed).
-# This is the simplest possible stream: 1 event, then close.
-_FORWARDED_EVENTS = {"attempt.completed", "attempt.failed"}
+# Forward ALL events to the client so they get live streaming (text_delta,
+# tool_call, tool_result, thinking_done, etc.) instead of just the final
+# answer.  Only noisy keepalive heartbeats are dropped.
+_DROPPED_EVENTS = {"heartbeat"}
+
+# Events that are forwarded: everything except dropped events.
+# (computed dynamically in the filter loop below)
 
 
 def _event_type_from_line(line: str) -> str | None:
@@ -57,27 +59,27 @@ def _event_type_from_line(line: str) -> str | None:
 
 
 async def _filtered_event_stream(session_id: str) -> Any:
-    """Forward upstream SSE events, keeping only terminal events and stopping after them.
+    """Forward upstream SSE events, dropping only heartbeats and stopping after terminal events.
 
     Behavior:
       - Each SSE event block is buffered until the terminating blank line.
-      - Only `attempt.completed` and `attempt.failed` are forwarded to the
-        client. All other events (text_delta, tool_call, tool_progress,
-        thinking_done, heartbeat, etc.) are dropped.
-      - After yielding the terminal event, the generator returns, closing the
-        stream.
+      - ALL events are forwarded to the client EXCEPT heartbeats (noisy
+        keepalives).  This includes text_delta, tool_call, tool_result,
+        thinking_done, llm_usage, attempt.completed, attempt.failed, etc.
+      - After yielding a terminal event (attempt.completed / attempt.failed),
+        the generator returns, closing the stream.
 
-    The client receives exactly 1 event containing the full final answer in
-    `attempt.completed.summary` (or the error in `attempt.failed.error`).
+    The client receives a live stream of all meaningful agent events and
+    can render the answer typing in real-time, show tool calls, etc.
     """
     buffer: list[str] = []
     current_event_type: str | None = None
     async for line in vibe_trading_client.stream_events(session_id):
         if line == "":
-            # End of an SSE event block. Forward only allowlisted events.
+            # End of an SSE event block.
             is_terminal = current_event_type in _TERMINAL_EVENTS
-            is_forwarded = current_event_type in _FORWARDED_EVENTS
-            if is_forwarded and buffer:
+            is_dropped = current_event_type in _DROPPED_EVENTS
+            if not is_dropped and buffer:
                 for buffered_line in buffer:
                     yield f"{buffered_line}\n"
                 yield "\n"  # the blank line that terminates the block
