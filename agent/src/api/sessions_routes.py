@@ -631,6 +631,63 @@ def register_sessions_routes(app: FastAPI) -> None:
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 
+    @app.post("/sessions/{session_id}/messages/stream", dependencies=[Depends(require_event_stream_auth)])
+    async def send_message_stream(session_id: str, payload: SendMessageRequest, request: Request):
+        """Send a user message AND stream the agent events in one request.
+
+        This is a combined endpoint that:
+          1. Sends the message (like POST /sessions/{id}/messages)
+          2. Immediately streams the SSE events (like GET /sessions/{id}/events)
+
+        This avoids the race condition where the client sends a message and
+        then tries to subscribe to events, only to miss the first events or
+        get a 502 Bad Gateway because the agent hasn't started yet.
+        """
+        _host_validate_path_param(session_id, "session_id")
+        svc = _host_get_session_service()
+        if not svc:
+            raise HTTPException(status_code=501, detail="Session runtime not enabled")
+        session = svc.get_session(session_id)
+        if not session:
+            raise HTTPException(status_code=404, detail=f"Session {session_id} not found")
+
+        # Send the message first
+        try:
+            await svc.send_message(
+                session_id=session_id,
+                content=payload.content,
+                include_shell_tools=_host_shell_tools_enabled_for_request(request),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+        # Now stream the events
+        async def event_generator():
+            async for event in svc.event_bus.subscribe(
+                session_id,
+                last_event_id=None,
+                replay_all=True,
+            ):
+                if await request.is_disconnected():
+                    break
+                yield event.to_sse()
+                relayed = _mandate_proposal_frame_from_tool_result(event)
+                if relayed is not None:
+                    yield relayed
+                live_action = _live_action_frame_from_tool_result(event)
+                if live_action is not None:
+                    yield live_action
+
+        return StreamingResponse(
+            event_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
     @app.post("/sessions/{session_id}/cancel", dependencies=[Depends(require_auth)])
     async def cancel_session(session_id: str):
         """Cancel the in-flight agent loop for this session."""

@@ -158,8 +158,9 @@ async def ai_run_stream(
 ) -> StreamingResponse:
     """One-shot streaming: create/reuse a session, send the prompt, stream SSE.
 
-    The gateway first creates (or reuses) a session and sends the message, then
-    forwards the upstream SSE event stream for that session.
+    Uses the combined /messages/stream endpoint when possible (send + stream
+    in one request) to avoid race conditions and Bad Gateway errors. Falls
+    back to two-step (send + events) if the combined endpoint is unavailable.
     """
     try:
         if payload.session_id:
@@ -168,7 +169,6 @@ async def ai_run_stream(
         else:
             session = await vibe_trading_client.create_session(title=payload.prompt[:60])
             session_id = session["session_id"]
-        await vibe_trading_client.send_message(session_id, payload.prompt)
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -177,7 +177,7 @@ async def ai_run_stream(
 
     async def event_generator():
         try:
-            async for chunk in _filtered_event_stream(session_id):
+            async for chunk in _filtered_event_stream_from_combined(session_id, payload.prompt):
                 yield chunk
         except Exception as exc:  # noqa: BLE001
             yield f"event: error\ndata: {exc}\n\n"
@@ -187,6 +187,38 @@ async def ai_run_stream(
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+async def _filtered_event_stream_from_combined(session_id: str, prompt: str) -> Any:
+    """Stream events from the combined send+stream endpoint with filtering.
+
+    Uses vibe_trading_client.send_message_stream() which calls the upstream
+    POST /sessions/{id}/messages/stream endpoint. Falls back to two-step
+    automatically if the combined endpoint is not available.
+    """
+    buffer: list[str] = []
+    current_event_type: str | None = None
+    async for line in vibe_trading_client.send_message_stream(session_id, prompt):
+        if line == "":
+            # End of an SSE event block.
+            is_terminal = current_event_type in _TERMINAL_EVENTS
+            is_dropped = current_event_type in _DROPPED_EVENTS
+            if not is_dropped and buffer:
+                for buffered_line in buffer:
+                    yield f"{buffered_line}\n"
+                yield "\n"  # the blank line that terminates the block
+            buffer = []
+            current_event_type = None
+            if is_terminal:
+                return
+            continue
+
+        # Track the event type from the `event:` header line.
+        if line.startswith("event: "):
+            current_event_type = _event_type_from_line(line)
+
+        # Buffer every line; we decide whether to forward at block end.
+        buffer.append(line)
 
 
 # ---------------------------------------------------------------------------
@@ -243,6 +275,50 @@ async def send_message(
         return await vibe_trading_client.send_message(session_id, body.content)
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+
+@router.post("/sessions/{session_id}/messages/stream")
+async def send_message_stream(
+    session_id: str,
+    body: SendMessageBody,
+    _: User = Depends(get_current_user),
+) -> StreamingResponse:
+    """Send a message AND stream the agent events in one request.
+
+    This is the combined endpoint that matches the URL pattern:
+        POST /ai/sessions/{session_id}/messages/stream
+
+    It sends the prompt and streams the SSE response in a single request,
+    avoiding the race condition that causes Bad Gateway errors.
+    """
+    async def event_generator():
+        try:
+            buffer: list[str] = []
+            current_event_type: str | None = None
+            async for line in vibe_trading_client.send_message_stream(session_id, body.content):
+                if line == "":
+                    is_terminal = current_event_type in _TERMINAL_EVENTS
+                    is_dropped = current_event_type in _DROPPED_EVENTS
+                    if not is_dropped and buffer:
+                        for buffered_line in buffer:
+                            yield f"{buffered_line}\n"
+                        yield "\n"
+                    buffer = []
+                    current_event_type = None
+                    if is_terminal:
+                        return
+                    continue
+                if line.startswith("event: "):
+                    current_event_type = _event_type_from_line(line)
+                buffer.append(line)
+        except Exception as exc:  # noqa: BLE001
+            yield f"event: error\ndata: {exc}\n\n"
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @router.get("/sessions/{session_id}/messages")

@@ -7,8 +7,13 @@ vibe-trading run -p "Backtest a 20/50-day MA crossover on AAPL for the past year
 .venv\Scripts\Activate.ps1
 vibe-trading
 
-# Start everything (Gateway 8035 + Agent 8060)
-powershell -ExecutionPolicy Bypass -File .\scripts\start-all.ps1
 
+.venv\Scripts\python.exe -c "import sys; sys.path.insert(0, 'agent'); from api_server import serve_main; sys.exit(serve_main(['--host','127.0.0.1','--port','8060']))"
+
+.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8035
+
+
+# Start everything (Gateway 8035 + Agent 8060)
+powershell -ExecutionPolicy Bypass -File D:\RUNNING_PROJECT\vibe-trading\scripts\start-all.ps1
 # Stop everything
-powershell -ExecutionPolicy Bypass -File .\scripts\stop-all.ps1
+powershell -ExecutionPolicy Bypass -File D:\RUNNING_PROJECT\vibe-trading\scripts\stop-all.ps1
